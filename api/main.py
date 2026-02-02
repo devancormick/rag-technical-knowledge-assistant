@@ -1,14 +1,17 @@
 import uuid
+import logging
 from pathlib import Path
 
-from fastapi import FastAPI, UploadFile, File, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi import FastAPI, UploadFile, File, HTTPException
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 import config
 from ingestion.pipeline import IngestionPipeline
 from vector_store.store import VectorStore
 from rag.chain import RAGChain
+
+logging.basicConfig(level=getattr(logging, config.LOG_LEVEL))
 
 app = FastAPI(
     title="RAG Technical Knowledge Assistant",
@@ -32,6 +35,10 @@ class QueryRequest(BaseModel):
 class QueryResponse(BaseModel):
     answer: str
     sources: list
+
+
+class ConfluenceIngestRequest(BaseModel):
+    url: str
 
 
 @app.get("/health")
@@ -74,6 +81,26 @@ async def upload_document(file: UploadFile = File(...)):
         raise HTTPException(status_code=500, detail=str(e))
 
 
+@app.post("/documents/ingest-confluence")
+async def ingest_confluence(request: ConfluenceIngestRequest):
+    if not request.url.strip():
+        raise HTTPException(status_code=400, detail="Confluence URL is required")
+
+    try:
+        chunks = ingestion_pipeline.process_confluence_url(request.url)
+        doc_id = str(uuid.uuid4())
+        count = vector_store.add_chunks(chunks, document_id=doc_id)
+        return {
+            "document_id": doc_id,
+            "url": request.url,
+            "chunks_indexed": count,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
 @app.post("/query", response_model=QueryResponse)
 async def query(request: QueryRequest):
     if not request.question.strip():
@@ -81,6 +108,18 @@ async def query(request: QueryRequest):
 
     result = rag_chain.query(request.question, top_k=request.top_k)
     return QueryResponse(answer=result.answer, sources=result.sources)
+
+
+@app.post("/query/stream")
+async def query_stream(request: QueryRequest):
+    if not request.question.strip():
+        raise HTTPException(status_code=400, detail="Question cannot be empty")
+
+    def generate():
+        for chunk in rag_chain.query_stream(request.question, top_k=request.top_k):
+            yield chunk
+
+    return StreamingResponse(generate(), media_type="text/plain")
 
 
 @app.get("/documents")

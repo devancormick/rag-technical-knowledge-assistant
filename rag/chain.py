@@ -1,12 +1,23 @@
-from typing import List
-from dataclasses import dataclass
 import json
+import logging
+from typing import List, Optional, Iterator
+from dataclasses import dataclass
 
-import ollama
 from ollama import Client
 
 import config
 from vector_store.store import VectorStore, SearchResult
+
+logger = logging.getLogger(__name__)
+
+RAG_PROMPT = """You are a technical support assistant. Answer the question based ONLY on the following context. Do not make up information. If the context does not contain the answer, say "I could not find this information in the provided documentation." Be concise and cite sources when possible.
+
+Context:
+{context}
+
+Question: {question}
+
+Answer:"""
 
 
 @dataclass
@@ -16,14 +27,19 @@ class RAGResponse:
     context_chunks: List[str]
 
 
-RAG_PROMPT = """You are a technical support assistant. Answer the question based ONLY on the following context. Do not make up information. If the context does not contain the answer, say "I could not find this information in the provided documentation."
-
-Context:
-{context}
-
-Question: {question}
-
-Answer (cite sources when possible):"""
+def _serpapi_search(query: str) -> Optional[str]:
+    if not config.SERPAPI_FALLBACK_ENABLED or not config.SERPAPI_API_KEY:
+        return None
+    try:
+        from serpapi import GoogleSearch
+        search = GoogleSearch({"q": query, "api_key": config.SERPAPI_API_KEY})
+        results = search.get_dict()
+        organic = results.get("organic_results", [])[:3]
+        snippets = [r.get("snippet", "") for r in organic if r.get("snippet")]
+        return "\n".join(snippets) if snippets else None
+    except Exception as e:
+        logger.warning("SerpAPI fallback failed: %s", e)
+        return None
 
 
 class RAGChain:
@@ -34,7 +50,6 @@ class RAGChain:
         self.client = Client(host=config.OLLAMA_BASE_URL)
 
     def _build_context(self, results: List[SearchResult]) -> str:
-        """Assemble retrieved chunks into context string."""
         parts = []
         for i, r in enumerate(results, 1):
             source = r.metadata.get("source", "unknown")
@@ -43,34 +58,77 @@ class RAGChain:
             parts.append(f"[Source {i}: {source}{page_str}]\n{r.content}")
         return "\n\n---\n\n".join(parts)
 
-    def query(self, question: str, top_k: int = config.TOP_K_CHUNKS) -> RAGResponse:
-        """Retrieve relevant context and generate answer."""
+    def query(
+        self,
+        question: str,
+        top_k: int = config.TOP_K_CHUNKS,
+        use_serpapi_fallback: bool = True,
+    ) -> RAGResponse:
         results = self.vector_store.search(query=question, top_k=top_k)
-        if not results:
+        context = self._build_context(results) if results else ""
+        used_web_fallback = False
+
+        if not results and use_serpapi_fallback:
+            web_context = _serpapi_search(question)
+            if web_context:
+                context = f"[Web Search Results]\n{web_context}"
+                used_web_fallback = True
+
+        if not context:
             return RAGResponse(
                 answer="I could not find any relevant documentation for your question.",
                 sources=[],
                 context_chunks=[],
             )
 
-        context = self._build_context(results)
         prompt = RAG_PROMPT.format(context=context, question=question)
+        try:
+            response = self.client.generate(
+                model=config.OLLAMA_MODEL,
+                prompt=prompt,
+                options={"temperature": 0.1, "num_predict": 1024},
+            )
+            answer = response["response"].strip()
+        except Exception as e:
+            logger.error("LLM generation failed: %s", e)
+            answer = "Sorry, I encountered an error generating the response. Please ensure Ollama is running."
 
-        response = self.client.generate(
-            model=config.OLLAMA_MODEL,
-            prompt=prompt,
-            options={"temperature": 0.1, "num_predict": 1024},
+        sources = (
+            [{"source": r.metadata.get("source"), "page": r.metadata.get("page")} for r in results]
+            if not used_web_fallback
+            else [{"source": "Web Search", "page": None}]
         )
-        answer = response["response"].strip()
-
-        sources = [
-            {"source": r.metadata.get("source"), "page": r.metadata.get("page")}
-            for r in results
-        ]
-        context_chunks = [r.content for r in results]
+        context_chunks = [r.content for r in results] if results else []
 
         return RAGResponse(
             answer=answer,
-            sources=sources,
+            sources=list(sources),
             context_chunks=context_chunks,
         )
+
+    def query_stream(
+        self,
+        question: str,
+        top_k: int = config.TOP_K_CHUNKS,
+    ) -> Iterator[str]:
+        results = self.vector_store.search(query=question, top_k=top_k)
+        context = self._build_context(results) if results else ""
+
+        if not context:
+            yield "I could not find any relevant documentation for your question."
+            return
+
+        prompt = RAG_PROMPT.format(context=context, question=question)
+        try:
+            stream = self.client.generate(
+                model=config.OLLAMA_MODEL,
+                prompt=prompt,
+                options={"temperature": 0.1, "num_predict": 1024},
+                stream=True,
+            )
+            for chunk in stream:
+                if "response" in chunk:
+                    yield chunk["response"]
+        except Exception as e:
+            logger.error("LLM stream failed: %s", e)
+            yield "Sorry, I encountered an error generating the response."

@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 import chromadb
 from chromadb.config import Settings
-from sentence_transformers import SentenceTransformer
 
 import config
 from ingestion.chunker import TextChunk
@@ -17,6 +16,24 @@ class SearchResult:
     distance: float
 
 
+def _get_embedding_function():
+    if config.EMBEDDING_PROVIDER == "openai" and config.OPENAI_API_KEY:
+        from openai import OpenAI
+        client = OpenAI(api_key=config.OPENAI_API_KEY)
+        model = config.OPENAI_EMBEDDING_MODEL
+
+        def embed(texts: List[str]) -> List[List[float]]:
+            resp = client.embeddings.create(input=texts, model=model)
+            return [e.embedding for e in resp.data]
+        return embed
+    else:
+        from sentence_transformers import SentenceTransformer
+        model = SentenceTransformer(config.EMBEDDING_MODEL)
+        def embed(texts: List[str]) -> List[List[float]]:
+            return model.encode(texts).tolist()
+        return embed
+
+
 class VectorStore:
     """Vector store for document embeddings using ChromaDB."""
 
@@ -25,7 +42,7 @@ class VectorStore:
     def __init__(self, persist_directory: Optional[Path] = None):
         self.persist_dir = persist_directory or config.CHROMA_DIR
         self.persist_dir.mkdir(parents=True, exist_ok=True)
-        self.embedding_model = SentenceTransformer(config.EMBEDDING_MODEL)
+        self._embed_fn = _get_embedding_function()
 
         self.client = chromadb.PersistentClient(
             path=str(self.persist_dir),
@@ -37,15 +54,13 @@ class VectorStore:
         )
 
     def _embed(self, texts: List[str]) -> List[List[float]]:
-        embeddings = self.embedding_model.encode(texts)
-        return embeddings.tolist()
+        return self._embed_fn(texts)
 
     def add_chunks(
         self,
         chunks: List[TextChunk],
         document_id: Optional[str] = None,
     ) -> int:
-        """Index chunks into the vector store."""
         if not chunks:
             return 0
 
@@ -70,38 +85,37 @@ class VectorStore:
         query: str,
         top_k: int = config.TOP_K_CHUNKS,
         filter_metadata: Optional[dict] = None,
+        similarity_threshold: Optional[float] = None,
     ) -> List[SearchResult]:
-        """Search for similar chunks by query."""
         query_embedding = self._embed([query])[0]
+        fetch_k = max(top_k * 2, 20) if similarity_threshold else top_k
         kwargs = {
             "query_embeddings": [query_embedding],
-            "n_results": top_k,
+            "n_results": fetch_k,
         }
         if filter_metadata:
             kwargs["where"] = filter_metadata
 
         results = self.collection.query(**kwargs)
+        threshold = similarity_threshold if similarity_threshold is not None else config.SIMILARITY_THRESHOLD
 
         search_results = []
         if results["documents"] and results["documents"][0]:
-            for i, (doc, meta, dist) in enumerate(
-                zip(
-                    results["documents"][0],
-                    results["metadatas"][0],
-                    results["distances"][0] if results.get("distances") else [0] * len(results["documents"][0]),
-                )
+            distances = results.get("distances")
+            dist_list = distances[0] if distances else [0.0] * len(results["documents"][0])
+            for doc, meta, dist in zip(
+                results["documents"][0],
+                results["metadatas"][0],
+                dist_list,
             ):
-                search_results.append(
-                    SearchResult(
-                        content=doc,
-                        metadata=meta,
-                        distance=dist,
-                    )
-                )
+                similarity = 1 - (dist / 2.0) if dist <= 2 else 0
+                if similarity >= threshold:
+                    search_results.append(SearchResult(content=doc, metadata=meta, distance=dist))
+                    if len(search_results) >= top_k:
+                        break
         return search_results
 
     def delete_by_document_id(self, document_id: str) -> None:
-        """Remove all chunks belonging to a document."""
         results = self.collection.get(
             where={"document_id": document_id},
             include=["metadatas"],
@@ -110,7 +124,6 @@ class VectorStore:
             self.collection.delete(ids=results["ids"])
 
     def list_documents(self) -> List[str]:
-        """List unique document IDs in the store."""
         results = self.collection.get(include=["metadatas"])
         doc_ids = set()
         for meta in results.get("metadatas", []):

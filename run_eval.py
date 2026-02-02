@@ -32,7 +32,7 @@ def main():
     results = evaluator.run_evaluation(samples)
     for r in results:
         print(f"\nQ: {r.question}")
-        print(f"A: {r.answer[:200]}...")
+        print(f"A: {(r.answer[:200] + '...') if len(r.answer) > 200 else r.answer}")
         print(f"Score: {r.score:.2f}, Hallucination risk: {r.is_hallucination_risk}")
 
     agg = evaluator.aggregate_scores(results)
